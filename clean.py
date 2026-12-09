@@ -7,7 +7,14 @@ errors = []
 seen = set()
 
 def validate(row):
-    title, category, source = row
+    # 结构校验：这一行必须正好能拆成 title/category/source 三列
+    try:
+        title, category, source = row
+    except (ValueError, TypeError):
+        # 少列、多列、或 row 根本不可迭代 —— 当作脏数据记下来，不让整个程序崩掉
+        return False, "列数异常"
+
+    # 内容校验：以下逻辑与异常无关，保持原样
     if not title.strip():
         return False, "标题为空"
     if "\ufffd" in title or "锟斤拷" in title:
