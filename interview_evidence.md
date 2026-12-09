@@ -131,7 +131,7 @@ W2 的 `clean.py` 已经能跑通：50 行脏数据、成功 35、跳过 15。�
 - **纯函数原则**：函数只靠参数活着，不碰全局可变状态——同样的输入必须给同样的输出，这是可测试的前提。
 - **边界值测试**：W3 写 pytest 时专门测"恰好 200 字"这个边界，off-by-one 最容易藏在这里。
 - **原因码归一化**：超长原因原本是 `f"标题超长{len(title)}"`，导致 `Counter` 把一类拆成三类。用 `startswith("标题超长")` 归类后统计恢复 4 类。更彻底的做法是源头就返回固定原因码——一处规范化胜过处处特判。
-- **`__main__` 保护**（待做）：让 pytest 能安全 `from clean import validate` 而不触发读文件和连数据库。
+- **`__main__` 保护**（已完成）：`clean.py` 的执行代码全部放进 `if __name__ == "__main__":`，pytest 可以安全 `from clean import validate` 而不触发读文件和连数据库。实测 import 后 `good/errors/seen` 仍为空。
 
 ### 如果面试官追问
 
@@ -140,3 +140,51 @@ W2 的 `clean.py` 已经能跑通：50 行脏数据、成功 35、跳过 15。�
 
 **"重跑脚本会不会产生重复数据？"**
 不会。入库用 `ON DUPLICATE KEY UPDATE`，撞 `(title, source)` 唯一键时改为更新。实测连跑两次，`documents` 始终 38 行——这就是幂等。
+
+## 证据三：W2 SQL 训练实测（2026-12-09）
+
+### 一句话版本（30 秒）
+
+"我在 50 行原始脏数据上手工写了三条 SQL：算出空标题率 10%、用 `(title, source)` 分组找出 5 组重复、验证 upsert 重跑不会增加行数。过程中踩了空字符串不是 NULL、ONLY_FULL_GROUP_BY 和受影响行数含义三个坑。"
+
+### 三条 SQL 与实测结果
+
+练习数据在 `documents_raw`（`docs.csv` 原始 50 行），正式数据在 `documents`（38 行）。
+
+**1. 空值率**：`COUNT(title)` 返回 50，但空标题实际有 5 行——因为 CSV 里的空标题是空字符串 `''`，不是 `NULL`。用 `NULLIF(TRIM(title), '')` 把空串转成 NULL 后再数：
+
+```sql
+select count(*),
+       count(*) - count(nullif(trim(title), '')) as blank_title,
+       round((count(*) - count(nullif(trim(title), ''))) / count(*) * 100, 1) as blank_rate
+from documents_raw;
+```
+
+结果：`50 | 5 | 10.0`，与 `clean.py` 跳过明细里的"空标题 5"一致。
+
+**2. 找重复**：只按 `title` 或只按 `source` 都不对，必须按两列的组合分组：
+
+```sql
+select left(title, 20) as title_head, source, count(*) as cnt
+from documents_raw
+group by title, source
+having count(*) > 1;
+```
+
+结果：5 组，每组 2 行。用子查询加 JOIN 回原表可取到 10 行明细（含 id 和 category），每组内两行的 category 相同。
+
+**3. upsert 的受影响行数**：同一条 `insert ... on duplicate key update` 连跑两次：
+
+| 情况 | 受影响行数 | 含义 |
+|---|---|---|
+| 第一次插入新行 | 1 | 新插入一行 |
+| 第二次，值完全相同 | 0 | 撞键成功，但没有任何列真正改变 |
+| 第三次，把 category 改成别的值 | 2 | MySQL 对"触发 update 的 upsert"固定返回 2，实际只改 1 行 |
+
+每次查 `documents` 都是 39 行（38 + 1 条练习行），删除练习行后回到 38——**受影响行数不等于新增行数**，幂等看的是最终状态。
+
+### 踩坑与预防
+
+- **空字符串 ≠ NULL**：`COUNT(col)` 会数空串。统计"空值"前先确认数据里到底是 NULL 还是 `''`，统一口径用 `NULLIF(TRIM(col), '')`。
+- **ONLY_FULL_GROUP_BY**：在 `GROUP BY title, source` 的查询里 `SELECT id, category` 会报 1055——一组有两行，MySQL 不知道该显示哪行的 id。要么只选分组列和聚合函数，要么用子查询回表取明细。
+- **`HAVING` vs `WHERE`**：`WHERE` 在分组前筛行，`HAVING` 在分组后筛组；"重复组"是分组后的条件，只能用 `HAVING`。
